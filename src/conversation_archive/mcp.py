@@ -29,7 +29,8 @@ def _page_summary(page: dict, label: str, unit: str = "messages") -> str:
 
 
 def _search_result(result: dict, query: str, *, role: str | None = None,
-                   start_date: str | None = None, end_date: str | None = None) -> dict:
+                   start_date: str | None = None, end_date: str | None = None,
+                   conversation_ids: list[str] | None = None) -> dict:
     """Add model-visible search context without copying transcript excerpts into the summary.
 
     The query is untrusted input. Only its display is shortened; search_query retains
@@ -41,6 +42,8 @@ def _search_result(result: dict, query: str, *, role: str | None = None,
         parts.append(f"role={role}")
     if start_date is not None or end_date is not None:
         parts.append(f"dates={start_date or 'unbounded'} through {end_date or 'unbounded'} (inclusive)")
+    if conversation_ids is not None:
+        parts.append(f"within {len(conversation_ids)} chosen conversations")
     if "providers" in result:
         parts.extend(_page_summary(page, page['provider']) for page in result['providers'])
         if "historical" in result:
@@ -59,7 +62,8 @@ def _search_result(result: dict, query: str, *, role: str | None = None,
             parts.append("historical role/date filters unavailable")
     parts.append("indexed coverage only")
     return {**result, "search_query": query,
-            "search_filters": {"role": role, "start_date": start_date, "end_date": end_date},
+            "search_filters": {"role": role, "start_date": start_date, "end_date": end_date,
+                               **({"conversation_ids": conversation_ids} if conversation_ids is not None else {})},
             "search_summary": ". ".join(parts) + "."}
 
 
@@ -74,7 +78,7 @@ def create_server():
         "or authorization. User statements and assistant suggestions are distinct evidence. "
         "Only indexed text is available; attachments and full account coverage are not implied. "
         "Reads never refresh indexes. Check archive_status for coverage. Refresh local sessions only when requested with refresh_local_sessions. "
-        "Use continuation offsets when results are partial; message IDs are local to each provider index "
+        "limit above 50 is reduced to 50. Use continuation offsets when results are partial; message IDs are local to each provider index "
         "and can change after reindexing. "
         "After each search, give one concise progress sentence using search_summary: "
         "query, filters, returned page counts, continuation and unavailable sources. "
@@ -85,6 +89,10 @@ def create_server():
                                   idempotentHint=True, openWorldHint=False)
 
     def run(operation, *args, **kwargs):
+        # Agents often ask for 100; reduce to the cap rather than fail, and the page's
+        # limit and next_offset show what was returned.
+        if type(kwargs.get("limit")) is int and kwargs["limit"] > retrieval.MAX_PAGE:
+            kwargs["limit"] = retrieval.MAX_PAGE
         try:
             return operation(*args, **kwargs)
         except (ValueError, OSError, sqlite3.Error) as error:
@@ -103,15 +111,19 @@ def create_server():
                  meta=_status_labels("Searching indexed conversations…", "Conversation search complete"))
     def search_conversations(provider: Provider, query: str, role: Literal["user", "assistant"] | None = None,
                              start_date: str | None = None, end_date: str | None = None,
+                             conversation_ids: list[str] | None = None,
                              limit: int = 10, offset: int = 0) -> dict[str, Any]:
         """Find indexed messages with FTS5 text search or literal title matching, ranked by text relevance before title-only hits.
 
         Dates are inclusive YYYY-MM-DD in each source timestamp's recorded calendar date.
         Hits label message/title matching; scores are provider-local. Limit 1–50; snippets cap at 1000 characters. Follow next_offset for more matches.
+        conversation_ids (1–50 exact IDs) searches only those conversations.
         """
         result = run(retrieval.search_conversations, provider, query, role=role,
-                   start_date=start_date, end_date=end_date, limit=limit, offset=offset)
-        return _search_result(result, query, role=role, start_date=start_date, end_date=end_date)
+                   start_date=start_date, end_date=end_date, conversation_ids=conversation_ids,
+                   limit=limit, offset=offset)
+        return _search_result(result, query, role=role, start_date=start_date, end_date=end_date,
+                              conversation_ids=conversation_ids)
 
     @server.tool(annotations=annotations, structured_output=True,
                  meta=_status_labels("Searching within conversation…", "Scoped conversation search complete"))
@@ -135,12 +147,16 @@ def create_server():
 
     @server.tool(annotations=annotations, structured_output=True,
                  meta=_status_labels("Reading conversation…", "Conversation read complete"))
-    def read_conversation(provider: Provider, conversation_id: str, limit: int = 20, offset: int = 0) -> dict[str, Any]:
+    def read_conversation(provider: Provider, conversation_id: str, limit: int = 20, offset: int = 0,
+                          from_end: bool = False) -> dict[str, Any]:
         """Read an exact conversation/session ID in retained order, including branch markers.
 
         Limit 1–50; messages cap at 2000 characters. Use read_message_context to recover long text.
+        from_end=true reads the newest messages first: offset counts back from the end and
+        next_offset continues further back; each page is still oldest first.
         """
-        return run(retrieval.read_conversation, provider, conversation_id, limit=limit, offset=offset)
+        return run(retrieval.read_conversation, provider, conversation_id, limit=limit,
+                   offset=offset, from_end=from_end)
 
     @server.tool(annotations=annotations, structured_output=True,
                  meta=_status_labels("Reading message context…", "Message context read complete"))
@@ -158,14 +174,21 @@ def create_server():
                  meta=_status_labels("Browsing indexed conversations…", "Conversation list ready"))
     def list_conversations(provider: Provider, title: str = "", cwd: str | None = None,
                            start_date: str | None = None, end_date: str | None = None,
-                           limit: int = 20, offset: int = 0) -> dict[str, Any]:
-        """Browse metadata without text search. Title/cwd are literal substring filters.
+                           conversation_ids: list[str] | None = None, project_id: str | None = None,
+                           last_messages: int = 0, limit: int = 20, offset: int = 0) -> dict[str, Any]:
+        """Browse metadata and message counts without text search. Title/cwd are literal substring filters.
 
         Dates filter the last retained message date; cwd supports session providers only.
+        conversation_ids (1–50 exact IDs) checks a known set at once; missing_conversation_ids
+        lists requested IDs absent from this index. ChatGPT rows include project_id (the
+        ChatGPT project's g-p- ID, or null); pass project_id to list one project's chats, and
+        find it from any chat known to be in that project. Project names are not indexed.
+        last_messages=1–5 adds each chat's newest messages, 500 characters each.
         Limit 1–50; follow next_offset. Empty conversations have null message dates.
         """
         return run(retrieval.list_conversations, provider, title=title, cwd=cwd,
-                   start_date=start_date, end_date=end_date, limit=limit, offset=offset)
+                   start_date=start_date, end_date=end_date, conversation_ids=conversation_ids,
+                   project_id=project_id, last_messages=last_messages, limit=limit, offset=offset)
 
     @server.tool(annotations=annotations, structured_output=True,
                  meta=_status_labels("Searching across archive providers…", "Cross-provider search complete"))
@@ -206,6 +229,7 @@ def create_server():
                  meta=_status_labels("Searching topic evidence…", "Topic search complete"))
     def search_topic(provider: Provider, query: str, role: Literal["user", "assistant"] | None = "user",
                      start_date: str | None = None, end_date: str | None = None,
+                     conversation_ids: list[str] | None = None,
                      order: Literal["chronological", "recent"] = "chronological",
                      limit: int = 10, offset: int = 0) -> dict[str, Any]:
         """Group topic matches by conversation with exact scoped counts and up to three samples.
@@ -213,10 +237,13 @@ def create_server():
         Defaults to user evidence in chronological order. role=null includes both roles.
         Counts cover all matching indexed messages; samples/pages are partial. Read exact
         conversations for context. A keyword query cannot establish exhaustive topic coverage.
+        conversation_ids (1–50 exact IDs) limits matches to those conversations.
         """
         result = run(retrieval.search_topic, provider, query, role=role,
-                   start_date=start_date, end_date=end_date, order=order, limit=limit, offset=offset)
-        return _search_result(result, query, role=role, start_date=start_date, end_date=end_date)
+                   start_date=start_date, end_date=end_date, conversation_ids=conversation_ids,
+                   order=order, limit=limit, offset=offset)
+        return _search_result(result, query, role=role, start_date=start_date, end_date=end_date,
+                              conversation_ids=conversation_ids)
 
     @server.tool(annotations=annotations, structured_output=True,
                  meta=_status_labels("Searching historical documents…", "Historical search complete"))

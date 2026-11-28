@@ -16,6 +16,7 @@ from .claude_code import paths as claude_code_paths
 from .exclusions import excluded_session_ids, is_excluded, sql_condition
 
 SESSION_PROVIDERS = {"codex", "claude_code"}
+MAX_CONVERSATION_IDS = 50
 
 PROVIDERS = {
     "chatgpt": chatgpt_paths.default_db_path,
@@ -89,9 +90,12 @@ def projection(provider: str, connection: sqlite3.Connection) -> str:
     return sql
 
 
+MAX_PAGE = 50
+
+
 def validate_page(limit: int, offset: int) -> None:
     """Reject oversized or invalid pages before querying."""
-    if type(limit) is not int or not 1 <= limit <= 50 or type(offset) is not int or not 0 <= offset <= 100000:
+    if type(limit) is not int or not 1 <= limit <= MAX_PAGE or type(offset) is not int or not 0 <= offset <= 100000:
         raise ValueError("limit must be 1–50 and offset 0–100000")
 
 
@@ -109,14 +113,16 @@ def page_result(rows, limit: int, offset: int, max_chars: int) -> dict:
 
 def search_conversations(provider: str, query: str, *, role: str | None = None,
                          start_date: str | None = None, end_date: str | None = None,
+                         conversation_ids: list[str] | None = None,
                          limit: int = 10, offset: int = 0, path: Path | None = None) -> dict:
     """Search indexed message text or titles using FTS5 syntax and inclusive timestamp dates.
 
     Text hits rank by FTS relevance before literal title-only hits; dates break ties.
     Scores are provider-local. Missing timestamps cannot match date filters.
+    conversation_ids restricts matches to those exact conversations.
     """
     validate_page(limit, offset)
-    predicate, args = search_predicate(query, role, start_date, end_date)
+    predicate, args = search_predicate(query, role, start_date, end_date, conversation_ids)
     with open_index(provider, path) as connection:
         sql = matched_messages(provider, connection, predicate)
         rows = connection.execute(sql + " ORDER BY relevance_score IS NULL, relevance_score, timestamp DESC, message_index_id DESC LIMIT ? OFFSET ?",
@@ -215,17 +221,27 @@ def search_within_conversation(provider: str, conversation_id: str, query: str, 
 
 
 def read_conversation(provider: str, conversation_id: str, *, limit: int = 20,
-                      offset: int = 0, path: Path | None = None) -> dict:
-    """Read messages in indexed order, preserving all retained branches; no branch is inferred."""
+                      offset: int = 0, from_end: bool = False, path: Path | None = None) -> dict:
+    """Read messages in indexed order, preserving all retained branches; no branch is inferred.
+
+    With from_end, offset counts back from the newest message and next_offset continues
+    further back; each page is still returned oldest first.
+    """
     validate_page(limit, offset)
     if not conversation_id or len(conversation_id) > 200:
         raise ValueError("conversation_id must contain 1–200 characters")
+    if type(from_end) is not bool:
+        raise ValueError("from_end must be boolean")
+    direction = "DESC" if from_end else "ASC"
     with open_index(provider, path) as connection:
         sql = projection(provider, connection)
         if not connection.execute(f"SELECT 1 FROM ({sql}) WHERE conversation_id=? LIMIT 1", (conversation_id,)).fetchone():
             raise ValueError("Conversation not found")
-        rows = connection.execute(f"SELECT * FROM ({sql}) WHERE conversation_id=? ORDER BY seq, message_index_id LIMIT ? OFFSET ?", (conversation_id, limit + 1, offset)).fetchall()
-        return {"provider": provider, **page_result(rows, limit, offset, 2000)}
+        rows = connection.execute(f"SELECT * FROM ({sql}) WHERE conversation_id=? ORDER BY seq {direction}, message_index_id {direction} LIMIT ? OFFSET ?", (conversation_id, limit + 1, offset)).fetchall()
+        result = page_result(rows, limit, offset, 2000)
+        if from_end:
+            result["items"].reverse()
+        return {"provider": provider, "from_end": from_end, **result}
 
 
 def read_message_context(provider: str, message_index_id: int, *, before: int = 2,
@@ -291,18 +307,48 @@ def literal_pattern(value: str) -> str:
     return '%' + value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
 
 
+LAST_MESSAGE_CHARS = 500
+
+
+def validate_conversation_ids(conversation_ids: list[str] | None) -> None:
+    if conversation_ids is None:
+        return
+    if (not isinstance(conversation_ids, list) or not 1 <= len(conversation_ids) <= MAX_CONVERSATION_IDS
+            or any(not isinstance(item, str) or not 1 <= len(item) <= 200 for item in conversation_ids)):
+        raise ValueError(f'conversation_ids must list 1–{MAX_CONVERSATION_IDS} IDs of 1–200 characters')
+
+
+def _validate_list_scope(provider: str, conversation_ids: list[str] | None,
+                         project_id: str | None, last_messages: int) -> None:
+    validate_conversation_ids(conversation_ids)
+    if project_id is not None:
+        if provider != 'chatgpt':
+            raise ValueError('project_id is supported only for chatgpt')
+        if not isinstance(project_id, str) or not 1 <= len(project_id) <= 200:
+            raise ValueError('project_id must contain 1–200 characters')
+    if type(last_messages) is not int or not 0 <= last_messages <= 5:
+        raise ValueError('last_messages must be 0–5')
+
+
 def list_conversations(provider: str, *, title: str = '', cwd: str | None = None,
                        start_date: str | None = None, end_date: str | None = None,
-                       limit: int = 20, offset: int = 0, path: Path | None = None) -> dict:
+                       conversation_ids: list[str] | None = None, project_id: str | None = None,
+                       last_messages: int = 0, limit: int = 20, offset: int = 0,
+                       path: Path | None = None) -> dict:
     """Browse conversation metadata, newest retained message first, without returning text.
 
     Dates filter the last retained message date. cwd is a literal directory substring
     for session providers only. Empty conversations are included with null message dates.
+    conversation_ids restricts to exact IDs and reports requested IDs absent from the index
+    (regardless of other filters). ChatGPT rows carry project_id, the ChatGPT project's
+    ``g-p-`` ID or null; project_id filters on it. last_messages adds each conversation's
+    newest 0–5 messages, oldest first, capped at LAST_MESSAGE_CHARS each.
     """
     validate_page(limit, offset)
     date_filters(start_date, end_date)
     if cwd is not None and provider not in {'codex', 'claude_code'}:
         raise ValueError('cwd is supported only for session providers')
+    _validate_list_scope(provider, conversation_ids, project_id, last_messages)
     with open_index(provider, path) as connection:
         normalized = projection(provider, connection)
         if provider == 'claude':
@@ -311,8 +357,14 @@ def list_conversations(provider: str, *, title: str = '', cwd: str | None = None
             table, key, source, directory = 'conversations', 'conversation_id', 'NULL', 'NULL'
         else:
             table, key, source, directory = 'sessions', 'session_id', 'c.source_path', 'c.cwd'
+        project = 'NULL'
+        if provider == 'chatgpt':
+            if 'project_id' in {row[1] for row in connection.execute('PRAGMA table_info(conversations)')}:
+                project = 'c.project_id'
+            elif project_id is not None:
+                raise ValueError('This ChatGPT index predates project IDs; refresh it to filter by project')
         sql = f"""SELECT c.{key} AS conversation_id, c.title, {source} AS source,
-            {directory} AS cwd, count(n.message_index_id) AS message_count,
+            {directory} AS cwd, {project} AS project_id, count(n.message_index_id) AS message_count,
             min(n.timestamp) AS first_message, max(n.timestamp) AS last_message
             FROM {table} c LEFT JOIN ({normalized}) n ON n.conversation_id=c.{key}
             WHERE coalesce(c.title, '') LIKE ? ESCAPE '\\'"""
@@ -322,15 +374,39 @@ def list_conversations(provider: str, *, title: str = '', cwd: str | None = None
         if cwd is not None:
             sql += " AND c.cwd LIKE ? ESCAPE '\\'"
             args.append(literal_pattern(cwd))
+        if conversation_ids is not None:
+            sql += f" AND c.{key} IN ({','.join('?' * len(conversation_ids))})"
+            args.extend(conversation_ids)
+        if project_id is not None:
+            sql += ' AND c.project_id = ?'
+            args.append(project_id)
         sql += f' GROUP BY c.{key} HAVING 1=1'
         for condition, value in (('substr(max(n.timestamp),1,10) >= ?', start_date), ('substr(max(n.timestamp),1,10) <= ?', end_date)):
             if value is not None:
                 sql += ' AND ' + condition
                 args.append(value)
         rows = connection.execute(sql + ' ORDER BY last_message DESC, conversation_id LIMIT ? OFFSET ?', args + [limit + 1, offset]).fetchall()
-        return {'provider': provider, 'items': [dict(row) for row in rows[:limit]],
-                'limit': limit, 'offset': offset, 'has_more': len(rows) > limit,
-                'next_offset': offset + limit if len(rows) > limit else None}
+        items = []
+        for row in rows[:limit]:
+            item = dict(row)
+            if provider != 'chatgpt':
+                item.pop('project_id')
+            if last_messages:
+                newest = connection.execute(
+                    f'SELECT * FROM ({normalized}) WHERE conversation_id=? ORDER BY seq DESC, message_index_id DESC LIMIT ?',
+                    (item['conversation_id'], last_messages)).fetchall()
+                item['last_messages'] = page_result(newest[::-1], last_messages, 0, LAST_MESSAGE_CHARS)['items']
+            items.append(item)
+        result = {'provider': provider, 'items': items,
+                  'limit': limit, 'offset': offset, 'has_more': len(rows) > limit,
+                  'next_offset': offset + limit if len(rows) > limit else None}
+        if conversation_ids is not None:
+            known_sql = f"SELECT c.{key} FROM {table} c WHERE c.{key} IN ({','.join('?' * len(conversation_ids))})"
+            if provider in SESSION_PROVIDERS:
+                known_sql += " AND " + sql_condition("c.session_id", excluded_session_ids())
+            known = {row[0] for row in connection.execute(known_sql, conversation_ids)}
+            result['missing_conversation_ids'] = [item for item in dict.fromkeys(conversation_ids) if item not in known]
+        return result
 
 
 def search_all_conversations(query: str, *, role: str | None = None,
@@ -390,24 +466,29 @@ def matched_messages(provider: str, connection: sqlite3.Connection, predicate: s
 
 
 def search_predicate(query: str, role: str | None, start_date: str | None,
-                     end_date: str | None) -> tuple[str, list]:
+                     end_date: str | None, conversation_ids: list[str] | None = None) -> tuple[str, list]:
     """Share exact match/filter semantics between message search and grouped topic search."""
     if not query.strip() or len(query) > 1000:
         raise ValueError("query must contain 1–1000 characters")
     if role not in {None, "user", "assistant"}:
         raise ValueError("role must be user or assistant")
     date_filters(start_date, end_date)
+    validate_conversation_ids(conversation_ids)
     predicate = "(message_index_id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?) OR title LIKE ? ESCAPE '\\')"
     args = [text_query(query), literal_pattern(query)]
     for condition, value in (("role = ?", role), ("substr(timestamp,1,10) >= ?", start_date), ("substr(timestamp,1,10) <= ?", end_date)):
         if value is not None:
             predicate += " AND " + condition
             args.append(value)
+    if conversation_ids is not None:
+        predicate += f" AND conversation_id IN ({','.join('?' * len(conversation_ids))})"
+        args.extend(conversation_ids)
     return predicate, args
 
 
 def search_topic(provider: str, query: str, *, role: str | None = "user",
                  start_date: str | None = None, end_date: str | None = None,
+                 conversation_ids: list[str] | None = None,
                  order: str = "chronological", limit: int = 10, offset: int = 0,
                  path: Path | None = None) -> dict:
     """Group all matching indexed messages by conversation, with exact scoped counts.
@@ -419,7 +500,7 @@ def search_topic(provider: str, query: str, *, role: str | None = "user",
     validate_page(limit, offset)
     if order not in {"chronological", "recent"}:
         raise ValueError("order must be chronological or recent")
-    predicate, args = search_predicate(query, role, start_date, end_date)
+    predicate, args = search_predicate(query, role, start_date, end_date, conversation_ids)
     with open_index(provider, path) as connection:
         matched = matched_messages(provider, connection, predicate)
         args = [text_query(query), literal_pattern(query)] + args

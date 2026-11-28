@@ -334,6 +334,26 @@ Date filters remain inclusive calendar dates, not an experimental as-of timestam
 message text. Optional title and session `cwd` filters match literal substrings;
 date bounds filter the last retained message date. Empty/untitled conversations
 remain browsable and have null message dates when no text is retained.
+`conversation_ids` (1–50 exact IDs) checks a known set in one call and reports
+requested IDs absent from the index in `missing_conversation_ids`.
+`last_messages` (0–5) adds each conversation's newest messages, oldest first,
+at most 500 characters each.
+
+ChatGPT rows include `project_id`: the ChatGPT project's `g-p-` ID, or null.
+Exports have no project field; a project chat's `conversation_template_id` holds
+that ID, while other `g-` template IDs are custom GPTs and are not recorded.
+Project names are not exported, so find a project's ID from any chat known to be
+in it, then pass `project_id` to list the rest. Indexes built before indexer
+version 6 return null until the next ChatGPT refresh, and refuse the filter.
+
+`read_conversation` accepts `from_end=true` to page back from the newest
+message; each page stays oldest first.
+
+`search_conversations` and `search_topic` accept `conversation_ids` (1–50 exact
+IDs) to search only those conversations, for example one project's chats from
+`list_conversations`. Page limits are 1–50; through the MCP, a larger `limit` is
+reduced to 50 rather than refused, and the returned `limit` and `next_offset`
+show the page actually read.
 
 `search_all_conversations` queries all four providers and returns independent
 pages. `limit` and `offset` apply **per provider**, not globally. Each provider

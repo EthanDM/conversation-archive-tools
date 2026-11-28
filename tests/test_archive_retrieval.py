@@ -141,6 +141,61 @@ class RetrievalTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             retrieval.read_conversation('codex','missing',path=self.paths['codex'])
 
+    def _check_list_scope_and_tails(self):
+        chatgpt=self.paths['chatgpt']
+        with sqlite3.connect(chatgpt) as connection:
+            connection.execute("UPDATE conversations SET project_id='g-p-synthetic'")
+            connection.execute("INSERT INTO conversations(conversation_id,title) VALUES ('other','Other')")
+        result=retrieval.list_conversations('chatgpt',project_id='g-p-synthetic',last_messages=2,path=chatgpt)
+        self.assertEqual([item['conversation_id'] for item in result['items']],['conv'])
+        self.assertEqual(result['items'][0]['project_id'],'g-p-synthetic')
+        tail=result['items'][0]['last_messages']
+        self.assertEqual([item['role'] for item in tail],['user','assistant'])
+        self.assertEqual(len(tail[0]['text']),retrieval.LAST_MESSAGE_CHARS)
+        self.assertTrue(tail[0]['truncated'])
+        self.assertNotIn('last_messages',retrieval.list_conversations('chatgpt',path=chatgpt)['items'][0])
+        result=retrieval.list_conversations('chatgpt',conversation_ids=['conv','missing','conv'],path=chatgpt)
+        self.assertEqual([item['conversation_id'] for item in result['items']],['conv'])
+        self.assertEqual(result['missing_conversation_ids'],['missing'])
+        # A requested ID outside the other filters is present, not missing.
+        result=retrieval.list_conversations('chatgpt',conversation_ids=['other'],project_id='g-p-synthetic',path=chatgpt)
+        self.assertEqual((result['items'],result['missing_conversation_ids']),([],[]))
+        codex=retrieval.list_conversations('codex',conversation_ids=['conv'],last_messages=1,path=self.paths['codex'])
+        self.assertNotIn('project_id',codex['items'][0])
+        self.assertEqual(codex['items'][0]['last_messages'][0]['role'],'assistant')
+        for arguments in ({'project_id':'g-p-synthetic'},{'conversation_ids':[]},{'conversation_ids':['x']*51},{'last_messages':6}):
+            with self.subTest(arguments=arguments), self.assertRaises(ValueError):
+                retrieval.list_conversations('codex',path=self.paths['codex'],**arguments)
+        older=Path(self.directory.name)/'older-chatgpt.sqlite'
+        with sqlite3.connect(chatgpt) as source, sqlite3.connect(older) as target:
+            source.backup(target)
+            target.execute('ALTER TABLE conversations DROP COLUMN project_id')
+        self.assertIsNone(retrieval.list_conversations('chatgpt',path=older)['items'][0]['project_id'])
+        with self.assertRaises(ValueError):
+            retrieval.list_conversations('chatgpt',project_id='g-p-synthetic',path=older)
+
+    def test_search_within_chosen_conversations(self):
+        for provider,path in self.paths.items():
+            with self.subTest(provider=provider):
+                self.assertEqual(len(retrieval.search_conversations(provider,'needle',conversation_ids=['conv'],path=path)['items']),2)
+                self.assertEqual(retrieval.search_conversations(provider,'needle',conversation_ids=['other'],path=path)['items'],[])
+                topic=retrieval.search_topic(provider,'needle',role=None,conversation_ids=['other','conv'],path=path)
+                self.assertEqual((topic['matching_conversations'],topic['matching_messages']),(1,2))
+                self.assertEqual(retrieval.search_topic(provider,'needle',conversation_ids=['other'],path=path)['matching_messages'],0)
+                for ids in ([],['x']*51,[''],'conv'):
+                    with self.assertRaises(ValueError):
+                        retrieval.search_conversations(provider,'needle',conversation_ids=ids,path=path)
+
+    def test_read_conversation_from_end(self):
+        for provider,path in self.paths.items():
+            with self.subTest(provider=provider):
+                newest=retrieval.read_conversation(provider,'conv',limit=1,from_end=True,path=path)
+                self.assertEqual([item['role'] for item in newest['items']],['assistant'])
+                earlier=retrieval.read_conversation(provider,'conv',limit=1,offset=newest['next_offset'],from_end=True,path=path)
+                self.assertEqual(([item['role'] for item in earlier['items']],earlier['has_more']),(['user'],False))
+                both=retrieval.read_conversation(provider,'conv',limit=2,from_end=True,path=path)
+                self.assertEqual([item['role'] for item in both['items']],['user','assistant'])
+
     def test_browse_and_cross_provider_partial_pages(self):
         for provider,path in self.paths.items():
             result=retrieval.list_conversations(provider,title='Archive',path=path)
@@ -157,6 +212,7 @@ class RetrievalTests(unittest.TestCase):
         self.assertEqual(len(retrieval.list_conversations('codex',cwd='project',path=self.paths['codex'])['items']),1)
         with self.assertRaises(ValueError):
             retrieval.list_conversations('claude',cwd='project',path=self.paths['claude'])
+        self._check_list_scope_and_tails()
         result=retrieval.search_all_conversations('needle',limit=1,paths=self.paths)
         self.assertFalse(result['partial'])
         self.assertTrue(all(page['has_more'] for page in result['providers']))
@@ -265,6 +321,11 @@ class RetrievalTests(unittest.TestCase):
                     self.assertFalse((await client.call_tool('archive_status',{})).isError)
                     browse=await client.call_tool('list_conversations',{'provider':'codex','title':'Archive'})
                     self.assertEqual(browse.structuredContent['items'][0]['message_count'],2)
+                    scoped=await client.call_tool('list_conversations',{'provider':'chatgpt','conversation_ids':['conv','missing'],'last_messages':1})
+                    self.assertEqual(scoped.structuredContent['missing_conversation_ids'],['missing'])
+                    self.assertEqual(scoped.structuredContent['items'][0]['last_messages'][0]['role'],'assistant')
+                    tail=await client.call_tool('read_conversation',{'provider':'chatgpt','conversation_id':'conv','limit':1,'from_end':True})
+                    self.assertEqual(tail.structuredContent['items'][0]['role'],'assistant')
                     combined=await client.call_tool('search_all_conversations',{'query':'needle','limit':1})
                     self.assertEqual(len(combined.structuredContent['providers']),4)
                     self.assertFalse(combined.structuredContent['partial'])
@@ -285,12 +346,17 @@ class RetrievalTests(unittest.TestCase):
                     self.assertFalse(empty.isError)
                     self.assertTrue(empty.structuredContent['conversation_available'])
                     for args in ({'provider':'codex','conversation_id':'conv','query':'"'},
-                                 {'provider':'codex','conversation_id':'conv','query':'needle','limit':51},
+                                 {'provider':'codex','conversation_id':'conv','query':'needle','limit':0},
                                  {'provider':'codex','conversation_id':'conv','query':'needle','start_date':'bad'}):
                         self.assertTrue((await client.call_tool('search_within_conversation',args)).isError)
                     self.assertTrue((await client.call_tool('refresh_local_sessions',{'provider':'chatgpt'})).isError)
-                    for args in ({'provider':'unknown','query':'needle'},{'provider':'codex','query':'needle','limit':51},{'provider':'codex','query':'"'}):
+                    for args in ({'provider':'unknown','query':'needle'},{'provider':'codex','query':'needle','limit':0},{'provider':'codex','query':'"'}):
                         self.assertTrue((await client.call_tool('search_conversations',args)).isError)
+                    capped=await client.call_tool('search_conversations',{'provider':'codex','query':'needle','limit':100})
+                    self.assertEqual((capped.isError,capped.structuredContent['limit']),(False,50))
+                    chosen=await client.call_tool('search_topic',{'provider':'chatgpt','query':'needle','role':None,'conversation_ids':['conv']})
+                    self.assertEqual(chosen.structuredContent['matching_conversations'],1)
+                    self.assertEqual(chosen.structuredContent['search_filters']['conversation_ids'],['conv'])
         before={p:hashlib.sha256(path.read_bytes()).digest() for p,path in self.paths.items()}
         asyncio.run(asyncio.wait_for(exercise(),30))
         self.assertEqual(before,{p:hashlib.sha256(path.read_bytes()).digest() for p,path in self.paths.items()})

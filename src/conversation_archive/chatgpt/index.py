@@ -21,7 +21,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from .paths import default_db_path, default_export_path
 
-INDEXER_VERSION = "5"
+INDEXER_VERSION = "6"
 INDEX_MODE_ALL_NODES = "all_nodes"
 INDEX_MODE_CURRENT_PATH_ONLY = "current_path_only"
 SHARDED_EXPORT_GLOB = "conversations-*.json"
@@ -368,7 +368,8 @@ CREATE TABLE IF NOT EXISTS conversations (
   create_time REAL,
   update_time REAL,
   create_time_iso TEXT,
-  update_time_iso TEXT
+  update_time_iso TEXT,
+  project_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -463,7 +464,24 @@ def _connect(db_path: Path) -> sqlite3.Connection:
             raise
     else:
         conn.executescript(SCHEMA_SQL)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(conversations)")}
+    if "project_id" not in columns:
+        # Indexes built before version 6 lack the column; the version bump refills it.
+        conn.execute("ALTER TABLE conversations ADD COLUMN project_id TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_conversations_project ON conversations(project_id)")
     return conn
+
+
+def _project_id(conversation: Dict[str, Any]) -> Optional[str]:
+    """Return the ChatGPT project a conversation belongs to, if any.
+
+    Exports carry no project field; a project chat's conversation_template_id is the
+    project's ``g-p-`` ID. Other ``g-`` template IDs are custom GPTs, not projects.
+    """
+    template_id = conversation.get("conversation_template_id")
+    if isinstance(template_id, str) and template_id.startswith("g-p-"):
+        return template_id
+    return None
 
 
 def _normalize_title(title: str) -> str:
@@ -617,14 +635,15 @@ def index_export(
 
                 cur.execute(
                     """
-                    INSERT INTO conversations(conversation_id, title, create_time, update_time, create_time_iso, update_time_iso)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO conversations(conversation_id, title, create_time, update_time, create_time_iso, update_time_iso, project_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(conversation_id) DO UPDATE SET
                       title=excluded.title,
                       create_time=excluded.create_time,
                       update_time=excluded.update_time,
                       create_time_iso=excluded.create_time_iso,
-                      update_time_iso=excluded.update_time_iso
+                      update_time_iso=excluded.update_time_iso,
+                      project_id=excluded.project_id
                     """,
                     (
                         conversation_id,
@@ -633,6 +652,7 @@ def index_export(
                         update_time_f,
                         _utc_iso(create_time),
                         _utc_iso(update_time),
+                        _project_id(conv),
                     ),
                 )
 

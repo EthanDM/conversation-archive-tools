@@ -122,6 +122,32 @@ class ChatGPTExportIndexTests(unittest.TestCase):
             index_export(FIXTURE_EXPORT, db_path, include_hidden=False, write_markdown_dir=None, limit=0, progress_every=0, reset=False, all_nodes=False, incremental=True)
             self.assertEqual(validate_database(db_path), (1, 2))
 
+    def test_records_project_ids_and_migrates_older_indexes(self) -> None:
+        import json
+        base = json.loads((FIXTURE_EXPORT / "conversations.json").read_text(encoding="utf-8"))[0]
+        variants = [("in-project", "g-p-synthetic"), ("custom-gpt", "g-synthetic"), ("plain", None)]
+        export = []
+        for conversation_id, template_id in variants:
+            conversation = dict(base, conversation_id=conversation_id, id=conversation_id)
+            conversation["conversation_template_id"] = template_id
+            export.append(conversation)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "conversations.json").write_text(json.dumps(export), encoding="utf-8")
+            db_path = root / "export.sqlite"
+            with sqlite3.connect(db_path) as connection:
+                # A version-5 index: no project_id column.
+                connection.executescript(
+                    "CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT);"
+                    "CREATE TABLE conversations (conversation_id TEXT PRIMARY KEY, title TEXT, create_time REAL,"
+                    " update_time REAL, create_time_iso TEXT, update_time_iso TEXT);"
+                    "INSERT INTO index_meta VALUES ('indexer_version_applied','5'),('index_mode_applied','current_path_only');"
+                )
+            index_export(root, db_path, include_hidden=False, write_markdown_dir=None, limit=None, progress_every=0, reset=False, all_nodes=False, incremental=True)
+            with sqlite3.connect(db_path) as connection:
+                projects = dict(connection.execute("SELECT conversation_id, project_id FROM conversations"))
+            self.assertEqual(projects, {"in-project": "g-p-synthetic", "custom-gpt": None, "plain": None})
+
 
 if __name__ == "__main__":
     unittest.main()
