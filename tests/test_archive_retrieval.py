@@ -146,6 +146,11 @@ class RetrievalTests(unittest.TestCase):
         with sqlite3.connect(chatgpt) as connection:
             connection.execute("UPDATE conversations SET project_id='g-p-synthetic'")
             connection.execute("INSERT INTO conversations(conversation_id,title) VALUES ('other','Other')")
+        # The column exists but no complete version-6 run has filled it.
+        with self.assertRaises(ValueError):
+            retrieval.list_conversations('chatgpt',project_id='g-p-synthetic',path=chatgpt)
+        with sqlite3.connect(chatgpt) as connection:
+            connection.execute("UPDATE index_meta SET value='6' WHERE key='indexer_version_applied'")
         result=retrieval.list_conversations('chatgpt',project_id='g-p-synthetic',last_messages=2,path=chatgpt)
         self.assertEqual([item['conversation_id'] for item in result['items']],['conv'])
         self.assertEqual(result['items'][0]['project_id'],'g-p-synthetic')
@@ -169,7 +174,10 @@ class RetrievalTests(unittest.TestCase):
         older=Path(self.directory.name)/'older-chatgpt.sqlite'
         with sqlite3.connect(chatgpt) as source, sqlite3.connect(older) as target:
             source.backup(target)
-            target.execute('ALTER TABLE conversations DROP COLUMN project_id')
+            # Rebuilt without the column, since DROP COLUMN needs SQLite 3.35.
+            target.executescript("CREATE TABLE old AS SELECT conversation_id,title,create_time,update_time,create_time_iso,update_time_iso FROM conversations;"
+                                 "PRAGMA legacy_alter_table=ON; DROP TABLE conversations; ALTER TABLE old RENAME TO conversations;"
+                                 "UPDATE index_meta SET value='5' WHERE key='indexer_version_applied';")
         self.assertIsNone(retrieval.list_conversations('chatgpt',path=older)['items'][0]['project_id'])
         with self.assertRaises(ValueError):
             retrieval.list_conversations('chatgpt',project_id='g-p-synthetic',path=older)

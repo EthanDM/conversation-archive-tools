@@ -748,7 +748,10 @@ def index_export(
             break
 
     conn.commit()
-    if reindexed_conversations > 0:
+    # A run cut short by --limit has not rewritten every conversation, so recording the
+    # version would let later incremental runs skip rows that still lack new fields.
+    stopped_at_limit = limit is not None and processed >= limit
+    if reindexed_conversations > 0 and not stopped_at_limit:
         cur.execute(
             "INSERT INTO index_meta(key, value) VALUES('indexer_version_applied', ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",

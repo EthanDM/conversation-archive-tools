@@ -318,6 +318,18 @@ def validate_conversation_ids(conversation_ids: list[str] | None) -> None:
         raise ValueError(f'conversation_ids must list 1–{MAX_CONVERSATION_IDS} IDs of 1–200 characters')
 
 
+# The ChatGPT indexer version that fills conversations.project_id. The column appears
+# as soon as an older index is opened for writing, but rows are filled only by a
+# complete run, which is when the indexer records its version.
+PROJECT_IDS_INDEXER_VERSION = 6
+
+
+def _project_ids_complete(connection: sqlite3.Connection) -> bool:
+    metadata = dict(connection.execute("SELECT key, value FROM index_meta"))
+    version = metadata.get('indexer_version_applied', metadata.get('indexer_version'))
+    return str(version or '').isdigit() and int(version) >= PROJECT_IDS_INDEXER_VERSION
+
+
 def _validate_list_scope(provider: str, conversation_ids: list[str] | None,
                          project_id: str | None, last_messages: int) -> None:
     validate_conversation_ids(conversation_ids)
@@ -361,8 +373,8 @@ def list_conversations(provider: str, *, title: str = '', cwd: str | None = None
         if provider == 'chatgpt':
             if 'project_id' in {row[1] for row in connection.execute('PRAGMA table_info(conversations)')}:
                 project = 'c.project_id'
-            elif project_id is not None:
-                raise ValueError('This ChatGPT index predates project IDs; refresh it to filter by project')
+            if project_id is not None and not _project_ids_complete(connection):
+                raise ValueError('This ChatGPT index has not recorded project IDs yet; refresh it to filter by project')
         sql = f"""SELECT c.{key} AS conversation_id, c.title, {source} AS source,
             {directory} AS cwd, {project} AS project_id, count(n.message_index_id) AS message_count,
             min(n.timestamp) AS first_message, max(n.timestamp) AS last_message

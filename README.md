@@ -344,7 +344,9 @@ Exports have no project field; a project chat's `conversation_template_id` holds
 that ID, while other `g-` template IDs are custom GPTs and are not recorded.
 Project names are not exported, so find a project's ID from any chat known to be
 in it, then pass `project_id` to list the rest. Indexes built before indexer
-version 6 return null until the next ChatGPT refresh, and refuse the filter.
+version 6 return null and refuse the filter until a complete ChatGPT refresh.
+A run cut short by `--limit` does not record the new indexer version, so the
+next refresh still rewrites every conversation.
 
 `read_conversation` accepts `from_end=true` to page back from the newest
 message; each page stays oldest first.
