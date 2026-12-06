@@ -20,7 +20,7 @@ from typing import Iterable, Iterator, Optional
 
 from .session_files import is_session_file, session_lines
 from .source_roots import ensure_scope_not_narrowed
-from ..exclusions import excluded_session_ids, exclusions_digest, sql_condition
+from ..exclusions import excluded_paths, excluded_session_ids, exclusions_digest, is_excluded_path, path_condition, sql_condition
 
 
 INDEXER_VERSION = "2"
@@ -599,7 +599,9 @@ def _refresh_index(
     if cursor.execute("SELECT value FROM index_meta WHERE key='excluded_sessions_digest'").fetchone() != (digest,):
         # Unchanged files may hold a newly excluded session's subagents or forks.
         incremental = False
+    excluded_folders = excluded_paths()
     cursor.execute(f"DELETE FROM sessions WHERE NOT ({sql_condition('session_id', excluded_ids)})")
+    cursor.execute(f"DELETE FROM sessions WHERE NOT ({path_condition('cwd', excluded_folders)})")
     version = cursor.execute("SELECT value FROM index_meta WHERE key='indexer_version'").fetchone()
     if version != (INDEXER_VERSION,):
         if limit is not None and cursor.execute("SELECT count(*) FROM sessions").fetchone()[0]:
@@ -629,6 +631,8 @@ def _refresh_index(
                 skipped += 1
                 continue
         parsed = parse_session_file(path, excluded_ids)
+        if parsed is not None and is_excluded_path(parsed.cwd, excluded_folders):
+            parsed = None
         if parsed is None:
             original_path = source_path[:-4] if source_path.endswith(".jsonl.zst") else source_path + ".zst"
             if original_path in prior_paths and original_path not in source_paths:

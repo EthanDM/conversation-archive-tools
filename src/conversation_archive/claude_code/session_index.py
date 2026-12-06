@@ -10,7 +10,7 @@ import sqlite3
 from pathlib import Path
 
 from ..codex.session_index import SCHEMA_SQL, repair_session_fts
-from ..exclusions import excluded_session_ids, exclusions_digest, is_excluded, sql_condition
+from ..exclusions import excluded_paths, excluded_session_ids, exclusions_digest, is_excluded, is_excluded_path, path_condition, sql_condition
 
 VERSION = "2"
 # Increment when parser semantics require unchanged source files to be reparsed.
@@ -222,12 +222,14 @@ def index_sessions(input_path: Path, db_path: Path, *, incremental: bool = True)
         _invalidate_outdated_parser_cache(connection)
         connection.execute("PRAGMA foreign_keys=ON")
         excluded_ids = excluded_session_ids()
-        digest = exclusions_digest(excluded_ids)
+        excluded_folders = excluded_paths()
+        digest = exclusions_digest(excluded_ids, excluded_folders)
         if connection.execute("SELECT value FROM index_meta WHERE key='excluded_sessions_digest'").fetchone() != (digest,):
             # A fork file of a newly excluded session may be unchanged on disk.
             incremental = False
         with connection:
             connection.execute(f"DELETE FROM sessions WHERE NOT ({sql_condition('session_id', excluded_ids)})")
+            connection.execute(f"DELETE FROM sessions WHERE NOT ({path_condition('cwd', excluded_folders)})")
         indexed = skipped = 0
         for path in files:
             if path.is_symlink() or (input_path.is_dir() and not path.resolve().is_relative_to(input_path)):
@@ -242,7 +244,8 @@ def index_sessions(input_path: Path, db_path: Path, *, incremental: bool = True)
                 continue
             session_id, messages = session["session_id"], session["messages"]
             # Fork files begin with their ancestors' events, so any listed ID excludes the file.
-            if any(is_excluded(candidate, excluded_ids) for candidate in [session_id, *session["observed_ids"]]):
+            if is_excluded_path(session["cwd"], excluded_folders) or any(
+                    is_excluded(candidate, excluded_ids) for candidate in [session_id, *session["observed_ids"]]):
                 with connection:
                     connection.execute("DELETE FROM sessions WHERE source_path=?", (str(path),))
                 continue
