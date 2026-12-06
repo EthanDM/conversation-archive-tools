@@ -13,7 +13,7 @@ from .chatgpt import paths as chatgpt_paths
 from .claude import paths as claude_paths
 from .codex import paths as codex_paths
 from .claude_code import paths as claude_code_paths
-from .exclusions import excluded_session_ids, is_excluded, sql_condition
+from .exclusions import excluded_paths, excluded_session_ids, is_excluded, path_condition, sql_condition
 
 SESSION_PROVIDERS = {"codex", "claude_code"}
 MAX_CONVERSATION_IDS = 50
@@ -85,6 +85,7 @@ def projection(provider: str, connection: sqlite3.Connection) -> str:
         # Every read builds on this projection, so excluded sessions never reach a caller,
         # even before the next refresh removes them from the index.
         sql += " WHERE " + sql_condition("m.session_id", excluded_session_ids())
+        sql += " AND " + path_condition("c.cwd", excluded_paths())
     connection.execute(sql + " LIMIT 0")
     connection.execute("SELECT rowid FROM messages_fts LIMIT 0")
     return sql
@@ -188,7 +189,10 @@ def search_within_conversation(provider: str, conversation_id: str, query: str, 
             table, identifier = "sessions", "session_id"
         exists = connection.execute(f"SELECT 1 FROM {table} WHERE {identifier}=? LIMIT 1",
                                     (conversation_id,)).fetchone() is not None
-        if provider in SESSION_PROVIDERS and is_excluded(conversation_id, excluded_session_ids()):
+        if provider in SESSION_PROVIDERS and exists and (
+                is_excluded(conversation_id, excluded_session_ids())
+                or connection.execute(f"SELECT 1 FROM sessions c WHERE c.session_id=? AND NOT ({path_condition('c.cwd', excluded_paths())})",
+                                      (conversation_id,)).fetchone()):
             exists = False
         fields = ["message_index_id", "conversation_id", "seq", "role", "timestamp", "title",
                   "source", "message_id", "parent_id", "is_sidechain", "node_id", "cwd"]
@@ -383,6 +387,7 @@ def list_conversations(provider: str, *, title: str = '', cwd: str | None = None
         args = [literal_pattern(title)]
         if provider in SESSION_PROVIDERS:
             sql += " AND " + sql_condition("c.session_id", excluded_session_ids())
+            sql += " AND " + path_condition("c.cwd", excluded_paths())
         if cwd is not None:
             sql += " AND c.cwd LIKE ? ESCAPE '\\'"
             args.append(literal_pattern(cwd))
@@ -416,6 +421,7 @@ def list_conversations(provider: str, *, title: str = '', cwd: str | None = None
             known_sql = f"SELECT c.{key} FROM {table} c WHERE c.{key} IN ({','.join('?' * len(conversation_ids))})"
             if provider in SESSION_PROVIDERS:
                 known_sql += " AND " + sql_condition("c.session_id", excluded_session_ids())
+                known_sql += " AND " + path_condition("c.cwd", excluded_paths())
             known = {row[0] for row in connection.execute(known_sql, conversation_ids)}
             result['missing_conversation_ids'] = [item for item in dict.fromkeys(conversation_ids) if item not in known]
         return result
